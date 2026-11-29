@@ -1,0 +1,9 @@
+trial_ref,candidate_id,section,event_type_like,event_date,tolerance_days,note
+NCT05009290,CAN-02,phase3,остановка исследования,2026-04-03,7,Статус TERMINATED; последнее обновление записи 2026-04-03 (причина: корректировка плана разработки спонсором)
+NCT04493853,CAN-01,phase3,результаты опубликованы,2026-09-10,0,resultsFirstPostDate в записи CAPItello-281
+,CAN-01,registration,%,2026-06-12,0,Drugs@FDA: efficacy supplement №4 (одобрение по PTEN-дефицитному mHSPC)
+,CAN-01,registration,%,2026-09-16,0,Drugs@FDA: efficacy supplement №6 (показание не установлено)
+NCT06551324,CAN-03,phase3,ожидаемое первичное завершение,2027-02-28,0,Плановая дата MEVPRO-1
+NCT06629779,CAN-03,phase3,ожидаемое первичное завершение,2027-09-30,0,Плановая дата MEVPRO-2
+NCT06136650,CAN-04,phase3,ожидаемое первичное завершение,2028-05-10,0,Плановая дата OMAHA-004
+NCT06136624,CAN-04,phase3,ожидаемое первичное завершение,2028-11-30,0,Плановая дата OMAHA-003

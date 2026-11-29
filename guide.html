@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8"><title>Гайд по базе данных Радара</title>
+<style>
+body{font-family:Arial,sans-serif;font-size:10.5pt;line-height:1.4;max-width:1000px;margin:auto;color:#111}
+h1{font-size:18pt;color:#1a3d6d}h2{font-size:14pt;color:#1a3d6d;border-bottom:1px solid #1a3d6d;margin-top:22px}h3{font-size:11.5pt}
+table{border-collapse:collapse;width:100%;margin:8px 0}td,th{border:1px solid #999;padding:4px 6px;vertical-align:top;font-size:9.5pt}th{background:#dfe8f3}
+pre{background:#f3f3f3;border:1px solid #ccc;padding:8px;font-size:9pt;white-space:pre-wrap;font-family:Consolas,monospace}
+.warn{background:#fff6d6;border-left:4px solid #e0a800;padding:6px 10px}
+</style></head><body>
+<h1>База данных «Радар перспективных молекул»: гайд-инструкция</h1>
+<p>Файлы: <b>radar.db</b> (SQLite), <b>build_db.py</b> (скрипт сборки), исходный Excel организаторов (<b>Prostate_Cancer_Trial_Registry.xlsx</b>). Версия от 29.11.2026, нозология: рак предстательной железы (РПЖ).</p>
+
+<div class="warn"><b>Что в базе проверено, а что нет. Прочитайте до начала работы.</b><br>
+1) Данные организаторов (35 исследований, 27 препаратов, 17 записей о регистрации в РФ, статистика РФ за 2024 год, определения конечных точек) загружены из их Excel без правок. У них статус «ГРЛС не сверен».<br>
+2) События, кандидаты и исследования с кодами RAD-xx собраны из вторичных источников (пресс-релизы, новостные обзоры, реестры). Во всех событиях стоит <code>verified=0</code>: перед защитой их нужно сверить с первоисточниками и поставить 1.<br>
+3) Баллы скоринга и параметры модели РФ — <b>черновые допущения</b> (<code>is_assumption=1</code>, <code>kind='assumption'</code>). Цена капивасертиба в модели — плейсхолдер, реальной цены в источниках нет. Выручка в модели — иллюстрация механики, а не прогноз.<br>
+4) Пробелы зафиксированы в таблице <code>data_gap</code>, их 7. Закрывать их — часть вашей работы.</div>
+
+<h2>1. Быстрый старт</h2>
+<h3>Открыть базу</h3>
+<p>Любой из способов: программа DB Browser for SQLite (бесплатная, с интерфейсом); командная строка <code>sqlite3 radar.db</code>; Python (модуль <code>sqlite3</code> входит в стандартную поставку).</p>
+<pre>python
+&gt;&gt;&gt; import sqlite3
+&gt;&gt;&gt; con = sqlite3.connect("radar.db")
+&gt;&gt;&gt; con.execute("SELECT * FROM v_priority_change").fetchall()</pre>
+<h3>Пересобрать базу с нуля</h3>
+<pre>pip install openpyxl
+python build_db.py data/Prostate_Cancer_Trial_Registry.xlsx radar.db</pre>
+<p>Скрипт удаляет старый radar.db и создаёт новый. Поэтому <b>все ручные правки в базе нужно либо вносить в build_db.py, либо делать резервную копию перед пересборкой</b>. Для рабочего режима рекомендуем: скрипт — для «чистой» сборки, SQL-правки — после неё.</p>
+
+<h2>2. Устройство базы</h2>
+<table><tr><th>Блок</th><th>Таблицы</th><th>Что хранит</th></tr>
+<tr><td>Источники и срезы</td><td><code>source</code>, <code>snapshot</code></td><td>Каждый источник с URL, страной и типом. Срез — датированный «снимок» (cutoff_date — на какую дату данные, load_date — когда загружено).</td></tr>
+<tr><td>Препараты</td><td><code>drug</code>, <code>drug_alias</code></td><td>Один препарат — одна строка. Все его имена (код разработки, торговое название, китайское и японское имя) — в drug_alias. Это решает задачу «в США код, в Японии другое название».</td></tr>
+<tr><td>Исследования</td><td><code>trial</code>, <code>trial_registry_id</code>, <code>trial_drug</code></td><td>Одно исследование — одна строка в trial, даже если оно зарегистрировано в нескольких реестрах. Реестровые номера (NCT, jRCT, CDE) — в trial_registry_id, ограничение UNIQUE(registry, reg_id) не даёт завести дубль. Фаза хранится как есть (I/II, II/III).</td></tr>
+<tr><td>Россия</td><td><code>ru_registration</code>, <code>ru_epidemiology</code></td><td>Регистрация и инструкции; онкостатистика Каприна 2024.</td></tr>
+<tr><td>Когорты</td><td><code>cohort</code></td><td>Дерево состояний РПЖ (9 узлов: все → M0 → mHSPC → PTEN-дефицит, nmCRPC, mCRPC, BRCA/HRR, PSMA+). Для большинства узлов численность по РФ NULL: данных нет.</td></tr>
+<tr><td>Кандидаты и события</td><td><code>candidate</code>, <code>candidate_trial</code>, <code>event</code></td><td>4 кандидата и 9 событий. У события три даты: <code>event_date</code>, <code>publish_date</code>, <code>load_date</code>. Плановые даты помечены <code>is_estimate=1</code>.</td></tr>
+<tr><td>Скоринг и решение</td><td><code>score_weight</code>, <code>candidate_score</code>, <code>score_penalty</code>, <code>recommendation</code></td><td>6 блоков с весами, баллы 0–5 по срезам, штрафы за события, решение с основанием, риском и условием пересмотра. Допустимые действия ограничены проверкой: разработка, лицензирование, производство, наблюдать, снизить приоритет.</td></tr>
+<tr><td>Модель РФ</td><td><code>model_scenario</code>, <code>model_param</code></td><td>Три сценария (low/base/high), каждый параметр помечен fact или assumption и имеет источник.</td></tr>
+<tr><td>Пробелы</td><td><code>data_gap</code></td><td>Где данных нет (missing), они противоречат (conflict) или источник недоступен (unavailable).</td></tr></table>
+
+<h3>Готовые представления (views)</h3>
+<table><tr><th>Представление</th><th>Для чего</th></tr>
+<tr><td><code>v_priority_change</code></td><td>Баллы кандидатов в срезах S1 и S2 и их изменение. Это главный экран для демонстрации «что изменило приоритет».</td></tr>
+<tr><td><code>v_events_between</code></td><td>События между срезами S1 (01.03.2026) и S2 (27.11.2026).</td></tr>
+<tr><td><code>v_candidate_score</code></td><td>Базовый балл, штрафы и итог по каждому кандидату и срезу.</td></tr>
+<tr><td><code>v_dossier</code></td><td>Сводка досье: когорта, права, статус в РФ, решение, итоговый балл.</td></tr>
+<tr><td><code>v_ru_model</code></td><td>Расчёт потребности и выручки РФ по сценариям; пересчитывается автоматически при изменении model_param.</td></tr>
+<tr><td><code>v_competitors_by_cohort</code></td><td>Исследования организаторов для сравнения на той же линии.</td></tr>
+<tr><td><code>v_duplicate_trial_ids</code></td><td>Контроль: исследования с несколькими записями в реестрах (проверять, что это одна запись, а не два исследования).</td></tr>
+<tr><td><code>v_quality_checks</code></td><td>Сводка качества: несверенные события, оценочные даты, число допущений, пробелы.</td></tr></table>
+
+<h2>3. Типовые задачи</h2>
+<h3>3.1. Запустить «радар» за период</h3>
+<pre>SELECT event_date, candidate_id, country, event_type, priority_effect, description
+FROM event
+WHERE event_date BETWEEN '2026-03-01' AND '2026-11-27'
+ORDER BY event_date;</pre>
+<p>Для стандартных двух срезов используйте <code>SELECT * FROM v_events_between;</code>. События без <code>event_date</code> (подача в ЕС, запись японского реестра) в выборку по периоду не попадают: смотрите их отдельно через <code>WHERE event_date IS NULL</code>.</p>
+
+<h3>3.2. Найти препарат по любому имени</h3>
+<pre>SELECT d.inn_ru, a.alias, a.alias_type
+FROM drug_alias a JOIN drug d USING(drug_id)
+WHERE a.alias = 'MK-5684';       -- вернёт: опевесостат</pre>
+<p>Правило: перед добавлением нового исследования найдите препарат по алиасу. Если не нашли — создайте drug и добавьте все известные имена. Так одна молекула не превращается в две.</p>
+
+<h3>3.3. Сравнить с конкурентами на той же линии</h3>
+<pre>SELECT trial_id, name, phase, experimental_arm, progression_endpoint_type, progression_result, os_result
+FROM trial
+WHERE origin = 'organizer' AND disease_state LIKE '%mCRPC%';</pre>
+<p>Сравнивайте только строки с одинаковым состоянием болезни, линией и типом точки (rPFS не равен PFS и MFS). Медианы разных исследований не ранжируйте: это прямое требование справочника. Поля со статусом NOT_EXTRACTED означают «не извлечено», а не «нет эффекта» и не ноль. Чтобы убрать такие строки: <code>WHERE st_orr = 'AVAILABLE'</code>.</p>
+
+<h3>3.4. Что зарегистрировано в РФ</h3>
+<pre>SELECT regimen, product, indication, grls_status FROM ru_registration;</pre>
+<p>Во всех 17 строках <code>grls_status = 'не сверен'</code>. Отсутствие записи не означает отсутствие регистрации. Нет подтверждённых российских карточек для 177Lu-PSMA-617, нирапариба + абиратерона и релуголикса: проверьте их в ГРЛС вручную.</p>
+
+<h3>3.5. Пересчитать потребность и выручку РФ (изменить допущение)</h3>
+<pre>-- Посмотреть текущий результат
+SELECT * FROM v_ru_model;
+
+-- Изменить цену в базовом сценарии
+UPDATE model_param SET value = 200000
+WHERE candidate_id='CAN-01' AND param='net_price_per_pack_rub' AND scenario='base';
+
+SELECT scenario, packs_year, revenue_rub FROM v_ru_model;   -- уже пересчитано</pre>
+<p>Что меняется: при цене 200 000 ₽ вместо 120 000 ₽ базовая выручка вырастает с ~57,8 до ~96,4 млн ₽ (иллюстративные числа). Можно менять любой параметр из списка: <code>share_prescribed</code> (доля назначений), <code>share_access</code>, <code>share_tested_pten</code>, <code>months_on_therapy_in_year</code> и т. д. <b>Год запуска</b> (<code>launch_year</code>) в текущей версии влияет только на подпись, а не на объём: чтобы год запуска менял расчёт, нужно добавить помесячную модель стартов (следующий шаг).</p>
+<p>Формула в <code>v_ru_model</code>: <code>новые пациенты × доля M1 × доля протестированных × доля PTEN-дефицита × доля подходящих × доступ × доля назначений = пролеченные; × месяцы терапии в году × упаковок в месяц = упаковки; × цена = выручка</code>. Параметры со статусом <code>fact</code> (сейчас только 59 405 впервые взятых на учёт) менять нельзя без нового источника.</p>
+
+<h3>3.6. Добавить новое событие</h3>
+<pre>INSERT INTO event(candidate_id, trial_id, country, section, event_type,
+                  event_date, publish_date, load_date, description,
+                  source_id, source_url, priority_effect, verified, is_estimate)
+VALUES ('CAN-03','RAD-04','US','phase3','результаты',
+        '2027-03-15','2027-03-16', date('now'),
+        'MEVPRO-1: первичный анализ rPFS ...',
+        (SELECT source_id FROM source WHERE name LIKE 'Pfizer Q3%'),
+        'https://...', 'up', 0, 0);</pre>
+<p>Обязательно: три даты (дата события, дата публикации, дата загрузки не смешиваются), источник и пометка <code>is_estimate</code> для плановых дат. Тип события выбирайте из списка ниже; для новых типов договоритесь в команде заранее.</p>
+<table><tr><th>Раздел (section)</th><th>Примеры event_type</th></tr>
+<tr><td>phase1</td><td>новый протокол, старт набора, первые данные у людей</td></tr>
+<tr><td>phase2</td><td>старт в целевой группе, промежуточные результаты, итоговые результаты</td></tr>
+<tr><td>phase3</td><td>результаты, остановка исследования, перенос сроков считывания, ожидаемое считывание. Результаты III фазы учитывать, обозначения совмещённых фаз сохранять.</td></tr>
+<tr><td>registration</td><td>подача заявки, принятие заявки, одобрение, одобрение (условное), новое показание, отказ, отзыв</td></tr></table>
+
+<h3>3.7. Показать, как отрицательное событие повлияло на приоритет</h3>
+<pre>SELECT c.name, e.event_date, e.event_type, p.points, p.reason
+FROM score_penalty p
+JOIN event e USING(event_id) JOIN candidate c ON c.candidate_id = p.candidate_id;
+
+SELECT * FROM v_priority_change;</pre>
+<p>Правила штрафов (заложены в проект, применяются вручную вставкой в <code>score_penalty</code>): остановка по причине эффективности или безопасности −3, по организационным причинам −1, отказ регулятора −3, сдвиг считывания −0,5. Сейчас применены два штрафа: резвилутамид (−1, причина остановки не раскрыта) и меврометостат (−0,5).</p>
+
+<h3>3.8. Добавить нового кандидата (чек-лист)</h3>
+<table><tr><th>Шаг</th><th>Что сделать</th></tr>
+<tr><td>1</td><td>Найти препарат по алиасу; если нет — создать drug и все алиасы (код, бренд, CN/JP).</td></tr>
+<tr><td>2</td><td>Создать trial (origin='radar', trial_id вида RAD-07) и записать реестровые номера в trial_registry_id. Если номер уже есть, база выдаст ошибку UNIQUE: это не новое исследование.</td></tr>
+<tr><td>3</td><td>Связать препарат и исследование в trial_drug; указать роль (эксперимент, основа схемы, контроль).</td></tr>
+<tr><td>4</td><td>Выбрать узел дерева в cohort. Если подходящего узла нет, добавить его с родителем.</td></tr>
+<tr><td>5</td><td>Создать candidate и candidate_trial.</td></tr>
+<tr><td>6</td><td>Внести события с источниками и тремя датами.</td></tr>
+<tr><td>7</td><td>Поставить баллы по 6 блокам в candidate_score для каждого среза; в rationale — почему такой балл.</td></tr>
+<tr><td>8</td><td>Внести recommendation: действие, главное основание, основной риск и условие пересмотра.</td></tr>
+<tr><td>9</td><td>Записать пробелы в data_gap.</td></tr>
+<tr><td>10</td><td>Запустить <code>SELECT * FROM v_quality_checks;</code></td></tr></table>
+
+<h3>3.9. Добавить новый срез</h3>
+<pre>INSERT INTO snapshot(label, cutoff_date, load_date, description)
+VALUES ('S3-2027-03-31', '2027-03-31', date('now'), 'Срез 3');</pre>
+<p>Затем внесите баллы и решения для нового snapshot_id. Сейчас представление <code>v_priority_change</code> жёстко сравнивает S1 и S2: для S3 нужно изменить метки в его тексте.</p>
+
+<h2>4. Правила качества (зашиты в структуру и проверяются)</h2>
+<table><tr><th>Правило из кейса</th><th>Как реализовано</th></tr>
+<tr><td>Дата события, публикации и загрузки хранятся раздельно</td><td>Три поля в event, срез имеет cutoff_date и load_date.</td></tr>
+<tr><td>Факты связаны с источниками, допущения помечены и редактируемы</td><td>source_id и source_url в событиях; <code>kind IN ('fact','assumption')</code> в модели; <code>is_assumption</code> в баллах.</td></tr>
+<tr><td>Повторы исследований не увеличивают результат</td><td>UNIQUE(registry, reg_id); одно исследование — одна строка; алиасы препаратов; представление v_duplicate_trial_ids.</td></tr>
+<tr><td>Видно, когда данных нет, они противоречат или источник недоступен</td><td>Статусы AVAILABLE / NOT_EXTRACTED / AVAILABLE_WITH_NOT_REACHED; NULL вместо нуля; таблица data_gap с типами missing / conflict / unavailable.</td></tr>
+<tr><td>Год запуска, клиническая неопределённость и права отражены в рекомендации</td><td>Поля recommendation (риск и условие пересмотра), candidate.rights_note, launch_year в модели.</td></tr>
+<tr><td>Детерминированная методология</td><td>Скоринг и расчёт РФ — это SQL-формулы над таблицами весов и параметров; без LLM на шаге расчёта.</td></tr></table>
+
+<h3>Типичные ошибки (не допускать)</h3>
+<table><tr><th>Ошибка</th><th>Почему неверно</th></tr>
+<tr><td>Брать 343 636 как число пациентов на терапии</td><td>Это контингент на учёте; для притока используйте 59 405 впервые взятых.</td></tr>
+<tr><td>Считать mCRPC как «контингент × доля IV стадии»</td><td>IV стадия включает N1M0 и не равна M1; для mCRPC в источниках численности нет (в cohort стоит NULL).</td></tr>
+<tr><td>Сравнивать медианы разных исследований</td><td>Разные популяции, линии, дизайн и точки.</td></tr>
+<tr><td>Подставлять 0 вместо «не извлечено» или «не достигнуто»</td><td>Это три разные вещи.</td></tr>
+<tr><td>Считать PSA50 или «ответ по боли» объективным ответом (ORR)</td><td>Это другие показатели; в справочнике они указаны отдельно.</td></tr>
+<tr><td>Ранжировать препараты по итоговому баллу без чтения оснований</td><td>Баллы сейчас — черновик, главное — recommendation и data_gap.</td></tr></table>
+
+<h2>5. Контроль качества перед защитой</h2>
+<pre>SELECT * FROM v_quality_checks;</pre>
+<p>Текущие значения: все 9 событий не сверены с первоисточниками, 2 события с оценочной датой, 2 события без даты, 17 записей РФ-регистрации не сверены, 10 допущений в модели, 7 пробелов данных. Показатель «trial без реестрового ID» = 33 ожидаем: в данных организаторов номера NCT есть не у всех исследований, мы добавили только указанные в их документе (ARAMIS, ARASENS, PROfound, PROpel). Остальные можно дополнять из ClinicalTrials.gov.</p>
+<p>Минимальный план проверки: (1) сверить 9 событий и поставить <code>verified=1</code>; (2) сверить 17 записей с ГРЛС; (3) обосновать или пересмотреть баллы; (4) заменить плейсхолдеры цены и упаковки; (5) закрыть пробелы по патентам; (6) собрать эталонный набор событий и измерить полноту автоматического сбора (для критерия «охват и пропуски»).</p>
+
+<h2>6. Что дальше (ограничения текущей версии)</h2>
+<table><tr><th>Ограничение</th><th>Следующий шаг</th></tr>
+<tr><td>Данные кандидатов внесены вручную из вторичных источников</td><td>Автозагрузчики: ClinicalTrials.gov API v2 (lastUpdatePostDate), openFDA, jRCT, CDE/ChiCTR; результат — те же таблицы trial / trial_registry_id / event.</td></tr>
+<tr><td>Нет патентных таблиц</td><td>Добавить patent(candidate_id, office, number, expiry, status, source); сейчас поле только patent_note.</td></tr>
+<tr><td>Модель РФ упрощена (средний срок терапии вместо помесячных стартов и циклов)</td><td>Таблицы start_month и cycle_retention; расчёт пациенто-циклов; сценарий launch_year как реальный сдвиг.</td></tr>
+<tr><td>Нет расчёта CER/ICER и бюджета плательщика</td><td>Добавить cost_per_cycle, effect_unit; формулы из листа «Пример ФЭ» организаторов.</td></tr>
+<tr><td>Только РПЖ и 4 кандидата</td><td>Ввести поле indication_area в candidate и расширить дерево когорт.</td></tr></table>
+</body></html>
